@@ -160,9 +160,9 @@ const STEP_STARTERS: Record<StepId, { title: string; description: string; prompt
 };
 
 const APPROVAL_MODE_HINTS: Record<string, string> = {
-  ask: "ask — every tool call requires approval",
+  ask: "ask — approve file edits and shell commands; reads run automatically",
   "auto-edit": "auto-edit — file edits auto-approved, shell still gated",
-  "full-auto": "full-auto — no approval gates (use with care)",
+  "full-auto": "full-auto — file edits auto-approved; shell always requires approval",
 };
 
 type StreamPayload = { run_id?: string | null } & (
@@ -940,11 +940,11 @@ export function ChatPanel({
                     options={[
                       { value: "ask", label: "Ask first" },
                       { value: "auto-edit", label: "Auto edit" },
-                      { value: "full-auto", label: "Full access" },
+                      { value: "full-auto", label: "Full auto" },
                     ]}
                     value={approvalMode}
                     onChange={setApprovalMode}
-                    labelTooltip={APPROVAL_MODE_HINTS[approvalMode]}
+                    labelTooltip={`${APPROVAL_MODE_HINTS[approvalMode]} — Trusted projects only; no OS sandbox.`}
                     size="sm"
                     variant="ghost"
                   />

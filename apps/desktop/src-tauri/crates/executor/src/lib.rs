@@ -256,12 +256,14 @@ pub fn read_only_tool_defs() -> Vec<providers::ToolDef> {
 }
 
 pub fn tool_requires_approval(name: &str, mode: ApprovalMode) -> bool {
+    if name == "run_shell" {
+        return true;
+    }
     match mode {
-        ApprovalMode::FullAuto => false,
-        ApprovalMode::AutoEdit => name == "run_shell",
+        ApprovalMode::FullAuto | ApprovalMode::AutoEdit => false,
         // ask gates mutations only — read_file/list_files are non-destructive and
         // approving every read makes implement unusable (dozens of clicks per run)
-        ApprovalMode::Ask => name == "write_file" || name == "edit_file" || name == "run_shell",
+        ApprovalMode::Ask => name == "write_file" || name == "edit_file",
     }
 }
 
@@ -550,6 +552,8 @@ mod tool_tests {
         assert!(!tool_requires_approval("list_files", ApprovalMode::Ask));
         assert!(!tool_requires_approval("write_file", ApprovalMode::AutoEdit));
         assert!(tool_requires_approval("run_shell", ApprovalMode::AutoEdit));
-        assert!(!tool_requires_approval("run_shell", ApprovalMode::FullAuto));
+        assert!(tool_requires_approval("run_shell", ApprovalMode::FullAuto));
+        assert!(!tool_requires_approval("write_file", ApprovalMode::FullAuto));
+        assert!(!tool_requires_approval("edit_file", ApprovalMode::FullAuto));
     }
 }
