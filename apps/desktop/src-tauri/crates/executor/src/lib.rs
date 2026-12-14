@@ -59,15 +59,21 @@ pub fn resolve_scoped(root: &Path, rel: &str) -> Result<PathBuf, ExecutorError> 
     } else {
         // Non-existent target: verify nearest existing ancestor stays inside.
         let mut probe = joined.clone();
-        while !probe.exists() {
-            if !probe.pop() {
-                return Err(ExecutorError::PathEscape(joined));
+        loop {
+            match probe.symlink_metadata() {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !probe.pop() {
+                        return Err(ExecutorError::PathEscape(joined));
+                    }
+                }
+                Err(e) => return Err(ExecutorError::Io(e)),
             }
         }
-        if let (Ok(canon_probe), Ok(canon_root)) = (probe.canonicalize(), root.canonicalize()) {
-            if !canon_probe.starts_with(&canon_root) {
-                return Err(ExecutorError::PathEscape(joined));
-            }
+        let canon_probe = probe.canonicalize()?;
+        let canon_root = root.canonicalize()?;
+        if !canon_probe.starts_with(&canon_root) {
+            return Err(ExecutorError::PathEscape(joined));
         }
     }
     Ok(joined)
@@ -406,6 +412,9 @@ fn search_recursive(dir: &Path, root: &Path, query: &str, out: &mut Vec<String>)
             break;
         }
         let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || name == "node_modules" || name == "target" {
@@ -434,6 +443,9 @@ fn list_recursive(dir: &Path, root: &Path, out: &mut Vec<String>, depth: usize) 
     }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name == "node_modules" || name == "target" {
@@ -469,6 +481,35 @@ mod tool_tests {
         let input = serde_json::json!({"path": "../evil.rs", "content": "x"});
         let err = execute_tool(tmp.path(), "write_file", &input, &[]).await.unwrap_err();
         assert!(matches!(err, ExecutorError::PathEscape(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writes_through_dangling_symlinks_are_rejected() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("new.txt");
+        std::os::unix::fs::symlink(&target, project.path().join("linked-file")).unwrap();
+        let result = execute_tool(project.path(), "write_file", &json!({"path": "linked-file", "content": "canary"}), &[]).await;
+        assert!(result.is_err());
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_tools_do_not_follow_symlinks_outside_project() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("private.txt"), "outside-canary").unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("private.txt"), project.path().join("linked-file")).unwrap();
+        let found = execute_tool(project.path(), "search_files", &json!({"path": ".", "query": "outside-canary"}), &[]).await.unwrap();
+        assert_eq!(found, "(no matches)");
+        let listed = execute_tool(project.path(), "list_files", &json!({"path": "."}), &[]).await.unwrap();
+        assert!(!listed.contains("private.txt"));
+        std::fs::write(project.path().join("local.txt"), "inside-canary").unwrap();
+        let found = execute_tool(project.path(), "search_files", &json!({"path": ".", "query": "inside-canary"}), &[]).await.unwrap();
+        assert!(found.contains("local.txt"));
     }
 
     #[tokio::test]

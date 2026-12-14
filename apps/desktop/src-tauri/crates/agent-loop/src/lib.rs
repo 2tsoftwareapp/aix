@@ -133,7 +133,15 @@ where
 
         let mut results = Vec::with_capacity(turn_calls.len());
         for call in &turn_calls {
-            let result = executor.execute(call).await;
+            let result = if config.tools.iter().any(|tool| tool.name == call.name) {
+                executor.execute(call).await
+            } else {
+                ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content: format!("tool not permitted for this run: {}", call.name),
+                    is_error: true,
+                }
+            };
             emit(LoopEvent::ToolFinished {
                 name: call.name.clone(),
                 is_error: result.is_error,
@@ -210,7 +218,11 @@ mod tests {
         LoopConfig {
             model: "m".into(),
             system: "s".into(),
-            tools: vec![],
+            tools: ["read_file", "write_file"].into_iter().map(|name| ToolDef {
+                name: name.into(),
+                description: name.into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }).collect(),
             max_tokens: 1024,
             max_iterations: 10,
         }
@@ -252,6 +264,47 @@ mod tests {
         assert_eq!(messages[1].tool_calls.len(), 1);
         assert_eq!(messages[2].tool_results.len(), 1);
         assert_eq!(messages[2].tool_results[0].tool_call_id, "t1");
+    }
+
+    #[tokio::test]
+    async fn unadvertised_tools_never_reach_executor() {
+        let p = ScriptedProvider::new(vec![
+            vec![
+                tool_call("t1", "write_file"),
+                tool_call("t2", "run_shell"),
+                tool_call("t3", "read_file"),
+                tool_call("t4", "memory_write_page"),
+                StreamEvent::Done,
+            ],
+            vec![StreamEvent::Done],
+        ]);
+        let ex = RecordingExecutor { executed: Mutex::new(vec![]) };
+        let mut cfg = config();
+        cfg.tools.retain(|tool| tool.name == "read_file");
+        let mut events = Vec::new();
+        let (_, messages) = run(&p, &cfg, "hi".into(), &ex, |e| events.push(e), CancellationToken::new()).await.unwrap();
+        assert_eq!(*ex.executed.lock().unwrap(), vec!["read_file"]);
+        let results = &messages[2].tool_results;
+        assert_eq!(results.len(), 4);
+        for (result, id) in results.iter().zip(["t1", "t2", "t3", "t4"]) {
+            assert_eq!(result.tool_call_id, id);
+            assert_eq!(result.is_error, id != "t3");
+        }
+        assert_eq!(events.iter().filter(|e| matches!(e, LoopEvent::ToolFinished { is_error: true, .. })).count(), 3);
+    }
+
+    #[tokio::test]
+    async fn empty_tool_set_denies_all_calls() {
+        let p = ScriptedProvider::new(vec![
+            vec![tool_call("t1", "read_file"), StreamEvent::Done],
+            vec![StreamEvent::Done],
+        ]);
+        let ex = RecordingExecutor { executed: Mutex::new(vec![]) };
+        let mut cfg = config();
+        cfg.tools.clear();
+        let (_, messages) = run(&p, &cfg, "hi".into(), &ex, |_| {}, CancellationToken::new()).await.unwrap();
+        assert!(ex.executed.lock().unwrap().is_empty());
+        assert!(messages[2].tool_results[0].is_error);
     }
 
     #[tokio::test]

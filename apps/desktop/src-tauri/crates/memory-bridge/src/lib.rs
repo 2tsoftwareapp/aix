@@ -9,6 +9,7 @@
 use ai_memory_core::{ActorContext, PagePath, ProjectId, Tier, WorkspaceId};
 use ai_memory_store::Store;
 use ai_memory_wiki::{Wiki, WritePageRequest};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -80,11 +81,7 @@ impl MemoryBridge {
             .writer
             .get_or_create_workspace(WORKSPACE_NAME)
             .await?;
-        let name = Path::new(project_key)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(project_key)
-            .to_string();
+        let name = format!("project-{:x}", Sha256::digest(project_key.as_bytes()));
         let proj = self
             .store
             .writer
@@ -245,6 +242,38 @@ mod tests {
             .unwrap();
         assert!(bridge.search("/proj/b", "shared-token-zzz", 5).await.unwrap().is_empty());
         assert_eq!(bridge.search("/proj/a", "shared-token-zzz", 5).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_basename_projects_are_isolated_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = MemoryBridge::open(dir.path()).unwrap();
+        bridge.write_page("/team-a/app", "p", "A", "alpha-canary").await.unwrap();
+        assert!(bridge.search("/team-b/app", "alpha-canary", 5).await.unwrap().is_empty());
+        assert!(bridge.recall("/team-b/app", "alpha-canary", 5).await.unwrap().is_empty());
+        bridge.write_page("/team-b/app", "p", "B", "beta-canary").await.unwrap();
+        assert_eq!(bridge.search("/team-a/app", "alpha-canary", 5).await.unwrap().len(), 1);
+        assert!(bridge.search("/team-a/app", "beta-canary", 5).await.unwrap().is_empty());
+        drop(bridge);
+        let bridge = MemoryBridge::open(dir.path()).unwrap();
+        assert_eq!(bridge.search("/team-a/app", "alpha-canary", 5).await.unwrap().len(), 1);
+        assert_eq!(bridge.search("/team-b/app", "beta-canary", 5).await.unwrap().len(), 1);
+        assert!(bridge.recall("/team-b/app", "alpha-canary", 5).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_legacy_memory_is_preserved_but_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = MemoryBridge::open(dir.path()).unwrap();
+        let ws = bridge.store.writer.get_or_create_workspace(WORKSPACE_NAME).await.unwrap();
+        let legacy = bridge.store.writer.get_or_create_project(ws, "app", Some("/team-a/app".into())).await.unwrap();
+        bridge.scopes.lock().unwrap().insert("/team-a/app".into(), (ws, legacy));
+        bridge.write_page("/team-a/app", "p", "Legacy", "legacy-canary").await.unwrap();
+        bridge.scopes.lock().unwrap().clear();
+        for key in ["/team-a/app", "/team-b/app"] {
+            assert!(bridge.search(key, "legacy-canary", 5).await.unwrap().is_empty());
+        }
+        assert!(bridge.read_page((ws, legacy), "p").unwrap().unwrap().body.contains("legacy-canary"));
     }
 
     #[tokio::test]
