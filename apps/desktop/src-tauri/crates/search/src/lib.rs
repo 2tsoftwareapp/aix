@@ -88,6 +88,51 @@ fn hex16(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// f32 wrapper with a total order for heap use; NaN scores are treated as equal.
+#[derive(PartialEq)]
+struct NotNan(f32);
+
+impl Eq for NotNan {}
+
+impl PartialOrd for NotNan {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NotNan {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.partial_cmp(&other.0).unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+/// Reversed ordering so `BinaryHeap` (a max-heap) evicts the lowest score
+/// first, retaining the best `limit` hits while streaming all vectors.
+struct HeapHit {
+    score: NotNan,
+    hit: Hit,
+}
+
+impl PartialEq for HeapHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score
+    }
+}
+
+impl Eq for HeapHit {}
+
+impl PartialOrd for HeapHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.score.cmp(&self.score)
+    }
+}
+
 impl ProjectIndex {
     pub fn open_or_create(data_dir: &Path, project_root: &Path) -> Result<Self, SearchError> {
         if !project_root.exists() {
@@ -411,34 +456,40 @@ impl ProjectIndex {
              JOIN embeddings e
                ON e.content_hash = c.content_hash AND e.model = ?1",
         )?;
-        let rows = stmt
-            .query_map(params![model], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? as u32,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut hits = Vec::new();
-        for (path, start_line, bytes) in rows {
+        // Stream rows and keep only the best `limit` hits on a min-heap so peak
+        // memory stays O(limit), not O(total vectors for the model).
+        let mut heap: std::collections::BinaryHeap<HeapHit> = std::collections::BinaryHeap::new();
+        for row in stmt.query_map(params![model], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as u32,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })? {
+            let (path, start_line, bytes) = row?;
             let vector = decode_vector(&bytes);
             if vector.len() != query_vector.len() {
                 continue;
             }
             let score = cosine_similarity(query_vector, &vector);
-            if score > 0.0 {
-                hits.push(Hit {
+            if score <= 0.0 {
+                continue;
+            }
+            heap.push(HeapHit {
+                score: NotNan(score),
+                hit: Hit {
                     path,
                     start_line,
                     score,
                     snippet: String::new(),
-                });
+                },
+            });
+            if heap.len() > limit {
+                heap.pop();
             }
         }
+        let mut hits: Vec<Hit> = heap.into_iter().map(|h| h.hit).collect();
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        hits.truncate(limit);
         self.fill_snippets(&mut hits);
         hits.dedup_by(|a, b| a.path == b.path && a.start_line.abs_diff(b.start_line) < CHUNK_OVERLAP as u32);
         Ok(hits)
